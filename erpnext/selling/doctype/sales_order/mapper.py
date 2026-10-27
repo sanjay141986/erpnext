@@ -11,7 +11,7 @@ from frappe.model.mapper import get_mapped_doc
 from frappe.model.utils import get_fetch_values
 from frappe.query_builder import Case
 from frappe.query_builder.functions import Sum
-from frappe.utils import add_days, cint, cstr, flt, nowdate, strip_html
+from frappe.utils import add_days, cint, flt, nowdate, strip_html
 
 from erpnext.accounts.party import CROSS_PARTY_FIELD_NO_MAP, get_party_account
 from erpnext.buying.utils import check_on_hold_or_closed_status
@@ -239,53 +239,70 @@ def set_serial_batch_for_bundle_reservation(source, target, use_serial_batch_fie
 					target_item.serial_and_batch_bundle = get_ssb_bundle_for_voucher(sre).name
 
 
-def has_items_from_other_sales_order(target_doc, sales_order: str) -> bool:
+def get_tax_structure(taxes) -> list[tuple]:
+	"""Return what decides how each tax row is calculated, leaving out the amount of Actual charges."""
+	return [
+		(
+			d.get("charge_type"),
+			d.get("account_head"),
+			d.get("cost_center"),
+			flt(d.get("rate")),
+			cint(d.get("row_id")),
+			cint(d.get("included_in_print_rate")),
+		)
+		for d in taxes or []
+	]
+
+
+def get_sales_order_tax_merge(target_doc, sales_order: str, so_field: str) -> frappe._dict:
+	"""Decide how the taxes of `sales_order` go onto `target_doc`, which may hold items of other Sales Orders.
+
+	The taxes are merged only when both have the same currency and the same tax rows in the same order,
+	so that every row applies to all the items and "On Previous Row" charges keep their base. Then the
+	existing rows are kept and the Actual charges of `sales_order` are added to them, unless the target
+	already has items of `sales_order` and so already holds its charges. Otherwise the taxes of
+	`sales_order` replace the existing ones, as before, with a warning.
+	"""
+	merge = frappe._dict(merge=False, add_actual_charges=False)
 	if not target_doc:
-		return False
+		return merge
 
 	if isinstance(target_doc, str):
 		target_doc = json.loads(target_doc)
 
-	return any(
-		d.get("against_sales_order") and d.get("against_sales_order") != sales_order
-		for d in target_doc.get("items") or []
+	sales_orders = {d.get(so_field) for d in target_doc.get("items") or [] if d.get(so_field)}
+	if not sales_orders - {sales_order}:
+		return merge
+
+	taxes = frappe.get_all(
+		"Sales Taxes and Charges",
+		filters={"parent": sales_order, "parenttype": "Sales Order", "parentfield": "taxes"},
+		fields=["charge_type", "account_head", "cost_center", "rate", "row_id", "included_in_print_rate"],
+		order_by="idx",
 	)
 
-
-def merge_sales_order_taxes(source, target) -> None:
-	"""Merge the tax rows of `source` into `target`, which already holds the taxes of other Sales Orders.
-
-	Identical rows are kept once (Actual charges are added up) and the rest are appended, so that
-	taxes get recalculated on all the items instead of being replaced by the last Sales Order's.
-	"""
-	target_idx_by_source_idx = {}
-
-	for tax in source.get("taxes"):
-		row_id = target_idx_by_source_idx.get(cint(tax.row_id)) if tax.row_id else None
-
-		target_tax = next(
-			(
-				d
-				for d in target.get("taxes")
-				if d.charge_type == tax.charge_type
-				and d.account_head == tax.account_head
-				and d.cost_center == tax.cost_center
-				and flt(d.rate) == flt(tax.rate)
-				and cint(d.included_in_print_rate) == cint(tax.included_in_print_rate)
-				and cint(d.row_id) == cint(row_id)
-			),
-			None,
+	if frappe.db.get_value("Sales Order", sales_order, "currency") == target_doc.get(
+		"currency"
+	) and get_tax_structure(taxes) == get_tax_structure(target_doc.get("taxes")):
+		merge.merge = True
+		merge.add_actual_charges = sales_order not in sales_orders
+	else:
+		frappe.msgprint(
+			_(
+				"The taxes of Sales Order {0} differ from the taxes of the other Sales Orders on this document, so they cannot be merged. The taxes have been replaced with those of {0}. Please review them, or create a separate document for each Sales Order."
+			).format(frappe.bold(sales_order)),
+			title=_("Taxes Not Merged"),
+			indicator="orange",
 		)
 
-		if target_tax:
-			if tax.charge_type == "Actual":
-				target_tax.tax_amount = flt(target_tax.tax_amount) + flt(tax.tax_amount)
-		else:
-			row = tax.as_dict(no_default_fields=True, no_child_table_fields=True)
-			row.row_id = cstr(row_id) if row_id else None
-			target_tax = target.append("taxes", row)
+	return merge
 
-		target_idx_by_source_idx[tax.idx] = target_tax.idx
+
+def add_sales_order_actual_charges(source, target) -> None:
+	"""Add the Actual charges of `source` to the same rows of `target`, which has the same tax rows."""
+	for source_tax, target_tax in zip(source.get("taxes"), target.get("taxes")):
+		if source_tax.charge_type == "Actual":
+			target_tax.tax_amount = flt(target_tax.tax_amount) + flt(source_tax.tax_amount)
 
 
 @frappe.whitelist()
@@ -305,8 +322,7 @@ def make_delivery_note(
 		sre_details = get_sre_reserved_qty_details_for_voucher("Sales Order", source_name)
 
 	mapped_qty_by_item = get_qty_already_mapped(target_doc, "so_detail")
-	# items of other Sales Orders are already on the target, keep their taxes and merge this order's into them
-	merge_taxes = has_items_from_other_sales_order(target_doc, source_name)
+	tax_merge = get_sales_order_tax_merge(target_doc, source_name, "against_sales_order")
 
 	mapper = {
 		"Sales Order": {
@@ -317,8 +333,8 @@ def make_delivery_note(
 		},
 		"Sales Taxes and Charges": {
 			"doctype": "Sales Taxes and Charges",
-			"reset_value": not merge_taxes,
-			"ignore": merge_taxes,
+			"reset_value": not tax_merge.merge,
+			"ignore": tax_merge.merge,
 		},
 		"Sales Team": {"doctype": "Sales Team", "add_if_empty": True},
 	}
@@ -344,8 +360,8 @@ def make_delivery_note(
 			# Skip pricing rule when the dn is creating from the pick list
 			target.ignore_pricing_rule = 1
 
-		if merge_taxes:
-			merge_sales_order_taxes(source, target)
+		if tax_merge.add_actual_charges:
+			add_sales_order_actual_charges(source, target)
 
 		target.run_method("set_missing_values")
 		target.run_method("set_po_nos")
@@ -535,6 +551,7 @@ def make_sales_invoice(
 	pending_qty_by_item = {}
 	amount_allowance_by_item = {}
 	mapped_qty_by_item = get_qty_already_mapped(target_doc, "so_detail")
+	tax_merge = get_sales_order_tax_merge(target_doc, source_name, "sales_order")
 
 	def is_unit_price_row(source):
 		return has_unit_price_items and source.qty == 0
@@ -612,6 +629,9 @@ def make_sales_invoice(
 
 	def set_missing_values(source, target):
 		target.flags.ignore_permissions = True
+		if tax_merge.add_actual_charges:
+			add_sales_order_actual_charges(source, target)
+
 		target.run_method("set_missing_values")
 		target.run_method("set_po_nos")
 		target.run_method("calculate_taxes_and_totals")
@@ -737,7 +757,8 @@ def make_sales_invoice(
 			},
 			"Sales Taxes and Charges": {
 				"doctype": "Sales Taxes and Charges",
-				"reset_value": True,
+				"reset_value": not tax_merge.merge,
+				"ignore": tax_merge.merge,
 			},
 			"Sales Team": {"doctype": "Sales Team", "add_if_empty": True},
 		},

@@ -9,7 +9,7 @@ import frappe.permissions
 from frappe.core.doctype.user_permission.test_user_permission import create_user
 from frappe.query_builder.functions import Sum
 from frappe.tests import change_settings
-from frappe.utils import add_days, cint, flt, getdate, nowdate, today
+from frappe.utils import add_days, cstr, flt, getdate, nowdate, today
 
 from erpnext.accounts.party import get_party_details
 from erpnext.controllers.accounts_controller import InvalidQtyError, get_due_date, update_child_qty_rate
@@ -347,29 +347,29 @@ class TestSalesOrder(ERPNextTestSuite):
 		self.assertEqual(dn.doctype, "Delivery Note")
 		self.assertEqual(len(dn.get("items")), len(so.get("items")))
 
+	def make_sales_order_with_taxes(self, taxes, qty=10, rate=100, item_list=None):
+		so = make_sales_order(qty=qty, rate=rate, item_list=item_list, do_not_save=True)
+		for charge_type, account_head, rate_or_amount, row_id in taxes:
+			so.append(
+				"taxes",
+				{
+					"charge_type": charge_type,
+					"account_head": account_head,
+					"cost_center": "_Test Cost Center - _TC",
+					"description": account_head,
+					"rate": 0 if charge_type == "Actual" else rate_or_amount,
+					"tax_amount": rate_or_amount if charge_type == "Actual" else 0,
+					"row_id": row_id,
+				},
+			)
+		return so.insert().submit()
+
 	def test_make_delivery_note_from_multiple_sales_orders_merges_taxes(self):
-		def get_tax(account_head, charge_type, rate=0, tax_amount=0, row_id=None):
-			return {
-				"charge_type": charge_type,
-				"account_head": account_head,
-				"cost_center": "_Test Cost Center - _TC",
-				"description": account_head,
-				"rate": rate,
-				"tax_amount": tax_amount,
-				"row_id": row_id,
-			}
-
-		vat = get_tax("_Test Account Service Tax - _TC", "On Net Total", rate=10)
-		so1 = make_sales_order(qty=10, rate=100, do_not_save=True)
-		so1.append("taxes", vat)
-		so1.append("taxes", get_tax("_Test Account Shipping Charges - _TC", "Actual", tax_amount=100))
-		so1.insert().submit()
-
-		so2 = make_sales_order(qty=5, rate=200, do_not_save=True)
-		so2.append("taxes", vat)
-		so2.append("taxes", get_tax("_Test Account Shipping Charges - _TC", "Actual", tax_amount=50))
-		so2.append("taxes", get_tax("_Test Account Excise Duty - _TC", "On Previous Row Amount", 5, row_id="1"))
-		so2.insert().submit()
+		vat = ("On Net Total", "_Test Account Service Tax - _TC", 10, None)
+		so1 = self.make_sales_order_with_taxes([vat, ("Actual", "_Test Account Shipping Charges - _TC", 100, None)])
+		so2 = self.make_sales_order_with_taxes(
+			[vat, ("Actual", "_Test Account Shipping Charges - _TC", 50, None)], qty=5, rate=200
+		)
 
 		dn = make_delivery_note(so1.name)
 		dn = make_delivery_note(so2.name, target_doc=dn)
@@ -377,15 +377,62 @@ class TestSalesOrder(ERPNextTestSuite):
 		self.assertEqual({d.against_sales_order for d in dn.items}, {so1.name, so2.name})
 		self.assertEqual(dn.net_total, 2000)
 		self.assertEqual(
-			[(d.account_head, d.tax_amount, cint(d.row_id)) for d in dn.taxes],
-			[
-				("_Test Account Service Tax - _TC", 200, 0),
-				("_Test Account Shipping Charges - _TC", 150, 0),
-				("_Test Account Excise Duty - _TC", 10, 1),
+			[(d.account_head, d.tax_amount) for d in dn.taxes],
+			[("_Test Account Service Tax - _TC", 200), ("_Test Account Shipping Charges - _TC", 150)],
+		)
+		self.assertEqual(dn.grand_total, 2350)
+		self.assertEqual(dn.grand_total, so1.grand_total + so2.grand_total)
+
+		si = make_sales_invoice(so1.name)
+		si = make_sales_invoice(so2.name, target_doc=si)
+		self.assertEqual({d.sales_order for d in si.items}, {so1.name, so2.name})
+		self.assertEqual(
+			[(d.account_head, d.tax_amount) for d in si.taxes],
+			[("_Test Account Service Tax - _TC", 200), ("_Test Account Shipping Charges - _TC", 150)],
+		)
+		self.assertEqual(si.grand_total, 2350)
+
+	def test_taxes_not_merged_for_sales_orders_with_different_taxes(self):
+		vat = ("On Net Total", "_Test Account Service Tax - _TC", 10, None)
+		freight = ("Actual", "_Test Account Shipping Charges - _TC", 50, None)
+		excise = ("On Previous Row Amount", "_Test Account Excise Duty - _TC", 5, "1")
+		so_with_vat = self.make_sales_order_with_taxes([vat])
+		so_without_tax = self.make_sales_order_with_taxes([], qty=5)
+		so_with_excise = self.make_sales_order_with_taxes([vat, freight, excise])
+
+		# a tax of one order must not be charged on the items of another order that does not have it
+		frappe.clear_messages()
+		dn = make_delivery_note(so_with_vat.name)
+		dn = make_delivery_note(so_without_tax.name, target_doc=dn)
+		self.assertEqual(len(dn.items), 2)
+		self.assertEqual(dn.taxes, [])
+		self.assertTrue(any("Taxes Not Merged" in cstr(m) for m in frappe.get_message_log()))
+
+		# an "On Previous Row" charge must not be re-pointed at a row that holds another order's tax
+		dn = make_delivery_note(so_with_vat.name)
+		dn = make_delivery_note(so_with_excise.name, target_doc=dn)
+		self.assertEqual(
+			[(d.account_head, d.tax_amount) for d in dn.taxes],
+			[(d.account_head, d.tax_amount) for d in so_with_excise.taxes],
+		)
+
+	def test_actual_charges_not_added_twice_when_sales_order_is_fetched_again(self):
+		freight = ("Actual", "_Test Account Shipping Charges - _TC", 100, None)
+		so1 = self.make_sales_order_with_taxes(
+			[freight],
+			item_list=[
+				{"item_code": "_Test Item", "warehouse": "_Test Warehouse - _TC", "qty": 5, "rate": 100},
+				{"item_code": "_Test Item 2", "warehouse": "_Test Warehouse - _TC", "qty": 5, "rate": 100},
 			],
 		)
-		self.assertEqual(dn.total_taxes_and_charges, 360)
-		self.assertEqual(dn.grand_total, 2360)
+		so2 = self.make_sales_order_with_taxes([("Actual", "_Test Account Shipping Charges - _TC", 50, None)])
+
+		dn = make_delivery_note(so1.name, kwargs={"filtered_children": [so1.items[0].name]})
+		dn = make_delivery_note(so2.name, target_doc=dn)
+		dn = make_delivery_note(so1.name, target_doc=dn, kwargs={"filtered_children": [so1.items[1].name]})
+
+		self.assertEqual(len(dn.items), 3)
+		self.assertEqual([d.tax_amount for d in dn.taxes], [150])
 
 	def test_over_delivery_of_fully_delivered_rows(self):
 		item_list = []
