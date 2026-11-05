@@ -300,7 +300,7 @@ def get_sales_order_tax_merge(target_doc, sales_order: str, so_field: str) -> fr
 
 def add_sales_order_actual_charges(source, target) -> None:
 	"""Add the Actual charges of `source` to the same rows of `target`, which has the same tax rows."""
-	for source_tax, target_tax in zip(source.get("taxes"), target.get("taxes")):
+	for source_tax, target_tax in zip(source.get("taxes"), target.get("taxes"), strict=True):
 		if source_tax.charge_type == "Actual":
 			target_tax.tax_amount = flt(target_tax.tax_amount) + flt(source_tax.tax_amount)
 

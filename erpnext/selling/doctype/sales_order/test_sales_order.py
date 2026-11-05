@@ -366,7 +366,9 @@ class TestSalesOrder(ERPNextTestSuite):
 
 	def test_make_delivery_note_from_multiple_sales_orders_merges_taxes(self):
 		vat = ("On Net Total", "_Test Account Service Tax - _TC", 10, None)
-		so1 = self.make_sales_order_with_taxes([vat, ("Actual", "_Test Account Shipping Charges - _TC", 100, None)])
+		so1 = self.make_sales_order_with_taxes(
+			[vat, ("Actual", "_Test Account Shipping Charges - _TC", 100, None)]
+		)
 		so2 = self.make_sales_order_with_taxes(
 			[vat, ("Actual", "_Test Account Shipping Charges - _TC", 50, None)], qty=5, rate=200
 		)
@@ -408,13 +410,15 @@ class TestSalesOrder(ERPNextTestSuite):
 		self.assertEqual(dn.taxes, [])
 		self.assertTrue(any("Taxes Not Merged" in cstr(m) for m in frappe.get_message_log()))
 
-		# an "On Previous Row" charge must not be re-pointed at a row that holds another order's tax
+		# an "On Previous Row" charge must not be re-pointed at a row that holds another order's tax,
+		# the taxes are replaced by those of the last order and calculated on all the items
 		dn = make_delivery_note(so_with_vat.name)
 		dn = make_delivery_note(so_with_excise.name, target_doc=dn)
 		self.assertEqual(
-			[(d.account_head, d.tax_amount) for d in dn.taxes],
-			[(d.account_head, d.tax_amount) for d in so_with_excise.taxes],
+			[(d.account_head, d.charge_type, cstr(d.row_id)) for d in dn.taxes],
+			[(d.account_head, d.charge_type, cstr(d.row_id)) for d in so_with_excise.taxes],
 		)
+		self.assertEqual([d.tax_amount for d in dn.taxes], [200, 50, 10])
 
 	def test_actual_charges_not_added_twice_when_sales_order_is_fetched_again(self):
 		freight = ("Actual", "_Test Account Shipping Charges - _TC", 100, None)
